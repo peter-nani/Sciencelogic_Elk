@@ -3,21 +3,21 @@ Science logic does not allow you to install any thrid party (filebeat) like appl
 
 #**<ins>SL1-to-ELK Log Shipper (Snippet Edition)</ins>**
 
-##Overview
+## Overview
 This project contains a Python-based Snippet Action designed for the ScienceLogic SL1 (Skylar One) platform. It performs two main tasks without requiring any agent installations on the target servers:
 
 Metric Collection: Pulls the Top 5 CPU-consuming processes via SSH(testing SSH connectivity).
 
 Log Shipping: Tails specific Linux log files, tracks the "last read" position using offset files, and ships new entries to an Elasticsearch (ELK) 9.x instance via HTTPS.
 
-##🛠 Prerequisites
+## 🛠 Prerequisites
 SL1 Collector: Must have network visibility to the target server (Port 22) and the ELK server (Port 9200).
 
 ELK Stack: Version 8.x or 9.x (Security enabled by default).
 
 Permissions: The SSH user must have read access to the target log files (e.g., /var/log/auto_hr.log).
 
-##🚀 Setup & User Inputs
+## 🚀 Setup & User Inputs
 Before running the code, update the following variables in the "CONFIG" sections of the script:
 
 1. ELK Connection (Target)
@@ -45,7 +45,7 @@ self.cred_details['cred_pwd']
 
 Ensure your SL1 Credential is aligned with the device.
 
-##📖 Detailed Logic Explanation
+## 📖 Detailed Logic Explanation
 How Log Shipping Works (The "Offset" System)
 To avoid sending the same logs every time the snippet runs, the script uses Offset Tracking:
 
@@ -57,17 +57,17 @@ The Push: Each new line is wrapped in a JSON payload and sent via requests.post 
 
 The Update: Once the push is finished, the bookmark is updated to the new total line count.
 
-###Handling Security
+## #Handling Security
 HTTPS/SSL: The script uses verify=False to handle self-signed certificates common in internal ELK setups.
 
 Auth: It uses HTTPBasicAuth for secure communication with the Elasticsearch API.
 
-##🧹 Manual Maintenance
+## 🧹 Manual Maintenance
 If you need to reset the shipping progress on a target server:
 
 Re-ship all logs: echo 0 > /tmp/offeset_storage_folder/offeset_storage_file.log.offset
 
 Stop/Clear Tracking: rm -rf /tmp/offeset_storage_folder
 
-##📝 Author
+## 📝 Author
 Prasanna Kumar Vundaty:  Modified: 02/10/2026
