@@ -12,99 +12,193 @@ from collections import defaultdict
 import urllib3
 
 # Suppress insecure request warnings for self-signed ELK certs
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-# --- CONFIG FOR ELK SHIPPING ---
+# urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 ELK_URL = "https://<ELK IP>/<ELK_INDEX>/_doc"
 ELK_USER = "USERNAME"
 ELK_PASS = "PASSWORD"
 
-REMOTE_OFFSET_DIR = "/tmp/sl1_offsets"
+REMOTE_OFFSET_DIR = "/tmp/log_offsets"
+MAX_RUNTIME = 300
+SAFE_MARGIN = 10
+CHECKPOINT_INTERVAL = 60
+
 linux_files = [
     '/var/log/auto_hr.log'
 ]
 
-# --- FUNCTION TO PUSH TO ELK ---
-def push_to_elk(log_line, file_source):
-    """Mimics the working curl -k -u command using requests"""
+
+def get_ssh_connection(host, port, username, password):
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    ssh.connect(host, port, username, password)
+    return ssh
+
+def get_total_lines(ssh, log_path):
+    cmd = "wc -l < {0}".format(log_path)
+    _, stdout, _ = ssh.exec_command(cmd)
+    output = stdout.read().decode().strip()
+    return int(output) if output.isdigit() else 0
+
+def get_cpu_metrics(ssh):
+    num_proc_to_display = 6
+    command = "ps -eo pid,ppid,%cpu,%mem,args --sort=-%cpu | head -{0}".format(num_proc_to_display)
+    stdin, stdout, stderr = ssh.exec_command(command)
+    result = stdout.readlines()
+
+    results = defaultdict(list)
+
+    for data in range(1, len(result)):
+        split_line = result[data].split()
+        if len(split_line) >= 5:
+            results['pid'].append((data-1, int(split_line[0])))
+            results['cpu'].append((data-1, split_line[2]))
+            results['process'].append((data-1, split_line[4]))
+
+    return results
+
+def ensure_offset_dir(ssh, directory):
+    ssh.exec_command("mkdir -p {0}".format(directory))
+
+def read_offset(ssh, offset_file):
+    _, stdout_off, _ = ssh.exec_command(
+        "[ -f {0} ] && cat {0} || echo 0".format(offset_file)
+    )
+    return int(stdout_off.read().decode().strip() or 0)
+
+def write_offset(ssh, offset_file, line_number):
+    ssh.exec_command(
+        "echo {0} > {1}".format(line_number, offset_file)
+    )
+
+def should_exit(start_time, max_runtime, safe_margin):
+    elapsed = time.time() - start_time
+    return elapsed >= (max_runtime - safe_margin)
+
+def should_checkpoint(last_checkpoint_time, interval):
+    return (time.time() - last_checkpoint_time) >= interval
+
+def push_to_elk(log_line, file_source, host):
     payload = {
         "@timestamp": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         "message": log_line,
         "source_file": file_source,
-        "host": self.cred_details.get('cred_host', 'unknown')
+        "host": host
     }
+
     try:
         response = requests.post(
             ELK_URL,
             json=payload,
             auth=HTTPBasicAuth(ELK_USER, ELK_PASS),
-            verify=False, # Equivalent to curl -k
+            verify=False,
             timeout=5
         )
-        print("ELK Response: {0} - {1}".format(response.status_code, response.text))
+
+        print("ELK Response:", response.status_code)
+
         return response.status_code
+
     except Exception as e:
         print("ELK Push Failed: {0}".format(str(e)))
         return None
 
-# --- MAIN LOGIC ---
-try:
+
+def process_log_file(
+    ssh,
+    log_path,
+    offset_dir,
+    start_time,
+    max_runtime,
+    safe_margin,
+    checkpoint_interval,
+    host
+):
+    safe_name = log_path.replace('/', '_')
+    offset_file = "{0}/{1}.offset".format(offset_dir, safe_name)
+
+    last_line = read_offset(ssh, offset_file)
+    total_lines = get_total_lines(ssh, log_path)
+    if total_lines < last_line:
+        print("Rotation detected. Resetting offset.")
+        write_offset(ssh, offset_file, 0)
+
+        push_to_elk(
+            "Log file rotated. Offset reset to 0.",
+            log_path,
+            host
+        )
+
+        last_line = 0
+
+    # Build streaming command HERE
+    ship_cmd = "sed -n '{0},$p' {1}".format(last_line + 1, log_path)
+
+    _, stdout_log, _ = ssh.exec_command(ship_cmd)
+
+    current_line_number = last_line
+    last_checkpoint_time = time.time()
+
+    for line in stdout_log:
+
+        if should_exit(start_time, max_runtime, safe_margin):
+            print("Graceful exit: Saving offset before timeout...")
+            write_offset(ssh, offset_file, current_line_number)
+            return
+
+        clean_line = line.strip()
+        if not clean_line:
+            continue
+
+        status = push_to_elk(clean_line, log_path, host)
+
+        if status and status in [200, 201]:
+            current_line_number += 1
+
+        if should_checkpoint(last_checkpoint_time, checkpoint_interval):
+            print("Checkpoint: Writing offset at line", current_line_number)
+            write_offset(ssh, offset_file, current_line_number)
+            last_checkpoint_time = time.time()
+
+    # Final write
+    print("Final offset write at line", current_line_number)
+    write_offset(ssh, offset_file, current_line_number)
+
+def main():
+    start_time = time.time()
+
     host = self.cred_details['cred_host']
     port = 22
     username = self.cred_details['cred_user']
     password = self.cred_details['cred_pwd']
 
-    ssh = paramiko.SSHClient()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(host, port, username, password)
+    ssh = get_ssh_connection(host, port, username, password)
 
-    # 1. TASK: CPU Metrics (Existing Logic)
-    num_proc_to_display = 6
-    command = "ps -eo pid,ppid,%cpu,%mem,args --sort=-%cpu | head -{0}".format(num_proc_to_display)
-    stdin, stdout, stderr = ssh.exec_command(command)
-    result = stdout.readlines()
-    
-    RESULTS = defaultdict(list)
-    for data in range(1, len(result)):
-        split_line = result[data].split()
-        if len(split_line) >= 5:
-            RESULTS['pid'].append((data-1, int(split_line[0])))
-            RESULTS['cpu'].append((data-1, split_line[2]))
-            RESULTS['process'].append((data-1, split_line[4]))
-    
-    # 2. TASK: Read New Logs and Push to ELK
-    ssh.exec_command("mkdir -p {0}".format(REMOTE_OFFSET_DIR)) #ensures that the folder /tmp/sl1_offsets exists on the remote target server. This folder will store small text files that act as "bookmarks." If the folder isn't there, the script would fail when trying to save the progress.
-    
-    for log_path in linux_files:
-        safe_name = log_path.replace('/', '_') #It converts a path like /var/log/auto_hr.log into _var_log_auto_hr.log.offset, which is a safe filename to use for the offset file. we might be monitoring multiple files. By replacing slashes with underscores, we create a unique, valid filename for every log path.
-        offset_file = "{0}/{1}.offset".format(REMOTE_OFFSET_DIR, safe_name) 
-        
-        # Get last line read
-        _, stdout_off, _ = ssh.exec_command("[ -f {0} ] && cat {0} || echo 0".format(offset_file)) #It tells the remote server: "If this offset file exists, tell me the number inside it; otherwise, tell me 0." The variable last_line now knows exactly where we stopped during the last run. If it's the first time running, it starts at 0.
-        last_line = int(stdout_off.read().decode().strip() or 0)
-        # Get current data (sed is more efficient than reading whole file into memory)
-        ship_cmd = "sed -n '{0},$p' {1}".format(last_line + 1, log_path) ##Instead of downloading a massive 1GB log file, we use the sed command on the remote server to stream only the lines starting from last_line + 1 to the end of the file ($p). This is very "light" on the network. Only the new text is sent over the SSH tunnel to our SL1 collector.
-        _, stdout_log, _ = ssh.exec_command(ship_cmd)
-        new_lines = stdout_log.readlines()
-        
-        if new_lines:
-            print("Shipping {0} lines to ELK...".format(len(new_lines)))
-            for line in new_lines: #It iterates through the list of new lines.
-                clean_line = line.strip() #It removes any leading or trailing whitespace characters from the log line, ensuring that the data sent to ELK is clean and formatted correctly. This is important because extra spaces or newline characters can cause issues when indexing logs in ELK.
-                if clean_line:
-                    push_to_elk(clean_line, log_path)
-            
-            # Update offset only after successful read
-            ssh.exec_command("echo $(wc -l < {0}) > {1}".format(log_path, offset_file)) #It counts the current total lines in the log file (wc -l) and overwrites the .offset file with that new number.
-
-    RESULTS['log'].append((0, "Success: Metrics and Logs pushed to ELK"))
-    result_handler.update(RESULTS)
-
-except Exception as ee:
-    print("ERROR:", ee)
-    result_handler.update({'log': [(0, "Snippet Error: {0}".format(str(ee)))]})
-finally:
     try:
+        RESULTS = get_cpu_metrics(ssh)
+
+        ensure_offset_dir(ssh, REMOTE_OFFSET_DIR)
+
+        for log_path in linux_files:
+            process_log_file(
+                ssh,
+                log_path,
+                REMOTE_OFFSET_DIR,
+                start_time,
+                MAX_RUNTIME,
+                SAFE_MARGIN,
+                CHECKPOINT_INTERVAL,
+                host
+            )
+
+        RESULTS['log'].append((0, "Success: Metrics and Logs pushed to ELK safely"))
+        result_handler.update(RESULTS)
+
+    except Exception as e:
+        print("ERROR:", e)
+        result_handler.update({'log': [(0, "Snippet Error: {0}".format(str(e)))]})
+
+    finally:
         ssh.close()
-    except:
-        pass
+
+
+main()
